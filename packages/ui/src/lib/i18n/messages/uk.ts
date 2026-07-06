@@ -1680,6 +1680,7 @@ export const dict: Record<I18nKey, string> = {
   "chat.scrollToBottom.aria": "Прокрутити вниз",
   "chat.promptNavigator.aria": "Навігація за промптами",
   "chat.promptNavigator.goToPrompt": "Перейти до промпту {number}",
+  "chat.promptNavigator.currentPrompt": "Поточний промпт",
   "chat.timeline.relative.justNow": "щойно",
   "chat.timeline.relative.minutesAgo": "{count} хв тому",
   "chat.timeline.relative.hoursAgo": "{count} год тому",
