@@ -382,3 +382,96 @@ describe('routeMessage skill invocation', () => {
     expect(sendCommandCalls).toHaveLength(0);
   });
 });
+
+describe('sendMessage target binding (cross-session leak guard)', () => {
+  // Regression guard: a message composed in a new-session draft must never be
+  // delivered to whatever session is current when the async send finally runs.
+  // If the draft closed mid-send (the user switched sessions during
+  // handleSubmit's pre-send awaits), sendMessage must fail closed rather than
+  // fall through to the live currentSessionId. With the fix absent, these sends
+  // would route to `session-A` and appear in `sendMessageCalls`.
+  const sendMessageCalls = [];
+  let originalSendMessage;
+
+  beforeEach(() => {
+    sendMessageCalls.length = 0;
+
+    const childStore = {
+      getState: () => ({ session_status: {} }),
+      setState: () => {},
+    };
+    const childStores = {
+      children: new Map(),
+      ensureChild: () => childStore,
+      getChild: () => childStore,
+    };
+    setActionRefs(opencodeClient, childStores, () => '/projects/alpha');
+    setOptimisticRefs(() => {}, () => {});
+    useConfigStore.setState({ isConnected: true });
+
+    originalSendMessage = opencodeClient.sendMessage;
+    opencodeClient.sendMessage = async (params) => {
+      sendMessageCalls.push(params);
+      return 'msg';
+    };
+
+    useSessionUIStore.setState({
+      currentSessionId: 'session-A',
+      currentSessionDirectory: '/projects/alpha',
+      newSessionDraft: { open: false, directoryOverride: null, parentID: null },
+      pendingChangesBarDismissed: new Map(),
+    });
+  });
+
+  afterEach(() => {
+    opencodeClient.sendMessage = originalSendMessage;
+    useSessionUIStore.setState({
+      currentSessionId: null,
+      newSessionDraft: { open: false, directoryOverride: null, parentID: null },
+    });
+  });
+
+  test('draft send fails closed when the draft closed mid-send (no leak to current session)', async () => {
+    await expect(
+      useSessionUIStore.getState().sendMessage(
+        'text intended for the Claude draft',
+        'provider-a',
+        'model-a',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'normal',
+        { requireOpenDraft: true },
+      ),
+    ).rejects.toThrow('draft-closed-before-send');
+
+    // Critical: it must NOT have been routed to the current session (session-A).
+    expect(sendMessageCalls).toHaveLength(0);
+  });
+
+  test('existing-session send with no resolvable target throws instead of mis-routing', async () => {
+    useSessionUIStore.setState({
+      currentSessionId: null,
+      newSessionDraft: { open: false, directoryOverride: null, parentID: null },
+    });
+
+    await expect(
+      useSessionUIStore.getState().sendMessage(
+        'orphan message',
+        'provider-a',
+        'model-a',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'normal',
+        undefined,
+      ),
+    ).rejects.toThrow('No target session');
+
+    expect(sendMessageCalls).toHaveLength(0);
+  });
+});
