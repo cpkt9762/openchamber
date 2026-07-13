@@ -175,6 +175,62 @@ const sanitizeSessionListPayload = (payload) => {
   return payload.map((session) => sanitizeSessionListItem(session));
 };
 
+// Each write/edit tool result carries a workspace-wide LSP diagnostics snapshot
+// ({ [filePath]: Diagnostic[] } for many files) that can reach ~1MB per part.
+// The UI only reads the acted-on file's entry, so the rest is dead weight that
+// inflates message payloads and stalls the renderer on session open. Keep only
+// the acted-on file's entry (or drop an oversized snapshot we can't attribute).
+const DIAGNOSTICS_MAX_BYTES_WHEN_UNMATCHED = 32 * 1024;
+
+export const trimToolPartDiagnostics = (part) => {
+  const state = part && typeof part === 'object' ? part.state : null;
+  if (!state || typeof state !== 'object') {
+    return part;
+  }
+  const metadata = state.metadata;
+  const diagnostics = metadata && typeof metadata === 'object' ? metadata.diagnostics : null;
+  if (!diagnostics || typeof diagnostics !== 'object' || Array.isArray(diagnostics)) {
+    return part;
+  }
+  const keys = Object.keys(diagnostics);
+  if (keys.length <= 1) {
+    return part;
+  }
+
+  const primaryPath = typeof state.input?.filePath === 'string' ? state.input.filePath : null;
+  let nextDiagnostics;
+  if (primaryPath && Object.prototype.hasOwnProperty.call(diagnostics, primaryPath)) {
+    nextDiagnostics = { [primaryPath]: diagnostics[primaryPath] };
+  } else if (JSON.stringify(diagnostics).length <= DIAGNOSTICS_MAX_BYTES_WHEN_UNMATCHED) {
+    return part;
+  } else {
+    nextDiagnostics = {};
+  }
+
+  return { ...part, state: { ...state, metadata: { ...metadata, diagnostics: nextDiagnostics } } };
+};
+
+export const sanitizeMessageListPayload = (payload) => {
+  if (!Array.isArray(payload)) {
+    return payload;
+  }
+  return payload.map((message) => {
+    const parts = message && typeof message === 'object' ? message.parts : null;
+    if (!Array.isArray(parts)) {
+      return message;
+    }
+    let changed = false;
+    const nextParts = parts.map((part) => {
+      const trimmed = trimToolPartDiagnostics(part);
+      if (trimmed !== part) {
+        changed = true;
+      }
+      return trimmed;
+    });
+    return changed ? { ...message, parts: nextParts } : message;
+  });
+};
+
 export const registerOpenCodeProxy = (app, deps) => {
   const {
     fs,
@@ -509,7 +565,7 @@ export const registerOpenCodeProxy = (app, deps) => {
     return canonicalizeDirectoryQuery(upstreamPathRaw);
   };
 
-  const forwardSanitizedSessionListRequest = async (req, res, next, logLabel) => {
+  const forwardSanitizedSessionListRequest = async (req, res, next, logLabel, sanitize = sanitizeSessionListPayload) => {
     try {
       const upstreamPath = await getRequestUpstreamPath(req);
       const result = await fetchSessionListPayload(upstreamPath, { req });
@@ -530,7 +586,7 @@ export const registerOpenCodeProxy = (app, deps) => {
       }
 
       res.setHeader('content-type', result.contentType);
-      res.json(sanitizeSessionListPayload(result.payload));
+      res.json(sanitize(result.payload));
     } catch (error) {
       if (isAbortError(error)) {
         return;
@@ -694,6 +750,10 @@ export const registerOpenCodeProxy = (app, deps) => {
 
   app.get('/api/experimental/session', (req, res, next) => {
     return forwardSanitizedSessionListRequest(req, res, next, 'experimental.session');
+  });
+
+  app.get('/api/session/:sessionID/message', (req, res, next) => {
+    return forwardSanitizedSessionListRequest(req, res, next, 'session.message', sanitizeMessageListPayload);
   });
 
   // Generic proxy for non-SSE OpenCode API routes.
