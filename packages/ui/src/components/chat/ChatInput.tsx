@@ -1897,7 +1897,19 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
             }
         }
 
-        const sendMessageOptions = delivery ? { delivery } : undefined;
+        // Bind the send target at submit time. The real sendMessage() below runs
+        // only after awaits (response-style fetch, snippet expansion); without
+        // capturing the target here, sendMessage re-reads the live global
+        // currentSessionId/draft and can deliver a typed message to whatever
+        // session the user switched to mid-send (cross-session mis-routing).
+        const sendMessageOptions = {
+            ...(delivery ? { delivery } : {}),
+            ...(newSessionDraftOpen && !currentSessionId
+                ? { requireOpenDraft: true }
+                : currentSessionId
+                    ? { sessionId: currentSessionId }
+                    : {}),
+        };
 
         // Build the primary message (first part) and additional parts
         let primaryText = '';
@@ -2379,6 +2391,18 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                     useInputStore.getState().setAttachedFiles(allAttachments);
                     toast.error(t('chat.chatInput.toast.sendAttachmentsFailed'));
                 }
+                return;
+            }
+
+            // The new-session draft was closed before this send completed (the
+            // user switched sessions during the pre-send awaits). We refused to
+            // route the message rather than leak it into the now-current session.
+            // Surface a localized failure instead of the raw internal marker.
+            if (normalized.includes('draft-closed-before-send')) {
+                if (allAttachments.length > 0) {
+                    useInputStore.getState().setAttachedFiles(allAttachments);
+                }
+                toast.error(t('chat.chatInput.toast.messageSendFailed'));
                 return;
             }
 

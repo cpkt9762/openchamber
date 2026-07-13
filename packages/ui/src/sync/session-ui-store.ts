@@ -173,6 +173,12 @@ export function routeMessage(params: {
 type SendMessageOptions = {
   sessionId?: string
   delivery?: 'steer'
+  // Set when the send was initiated from an open new-session draft. sendMessage()
+  // runs after handleSubmit's pre-send awaits (response-style fetch, snippet
+  // expansion); if the draft closed in the meantime — e.g. the user switched
+  // sessions mid-send — we must NOT fall through to the live currentSessionId,
+  // which would deliver the message into an unrelated session (cross-session leak).
+  requireOpenDraft?: boolean
 }
 
 type AssistantMessageSessionExecution = {
@@ -1058,7 +1064,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
     }
 
     // ---- New session from draft ----
-    if (!options?.sessionId && draft?.open) {
+    // A draft-initiated send must resolve to the draft it started from. If the
+    // draft closed before this async send ran (e.g. the user switched sessions
+    // during handleSubmit's pre-send awaits), do NOT fall through to the
+    // existing-session branch below — that routes the message to whatever session
+    // is now current (cross-session leak). Fail closed instead.
+    const isDraftSend = options?.requireOpenDraft === true || (!options?.sessionId && draft?.open)
+    if (isDraftSend) {
+      if (!draft?.open) {
+        throw new Error("draft-closed-before-send")
+      }
       const createdDraftSession = await materializeOpenDraftSession({
         providerID,
         modelID,
@@ -1162,8 +1177,14 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
       filename: a.filename,
     }))
 
+    if (!targetSessionId) {
+      // No draft and no resolved session — refuse rather than routing with an
+      // empty sessionId, which the server would mis-handle / drop silently.
+      throw new Error("No target session for message; aborting to avoid mis-routing")
+    }
+
     await routeMessage({
-      sessionId: targetSessionId || "",
+      sessionId: targetSessionId,
       directory: currentSessionDirectory,
       content,
       providerID,
