@@ -213,6 +213,7 @@ const state = {
   sshStatuses: new Map(),
   sshLogs: new Map(),
   trayController: null,
+  lastDockBadgeCount: -1,
   lastFocusedWindowId: null,
   keepAwakeBlockerId: null,
 };
@@ -3642,8 +3643,11 @@ const handleInvoke = async (browserWindow, command, args = {}) => {
       try {
         const rawCount = args && typeof args.dockBadgeCount === 'number' ? args.dockBadgeCount : 0;
         const badgeCount = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
-        if (typeof app.setBadgeCount === 'function') {
+        // setBadgeCount is a native UI call; skip it when unchanged to avoid
+        // redundant per-snapshot churn (same rationale as the tray diffing).
+        if (typeof app.setBadgeCount === 'function' && badgeCount !== state.lastDockBadgeCount) {
           app.setBadgeCount(badgeCount);
+          state.lastDockBadgeCount = badgeCount;
         }
       } catch (error) {
         log.warn('[electron] dock badge update failed', error);
