@@ -1,8 +1,8 @@
 diff --git a/packages/ui/src/components/chat/ChatInput.tsx b/packages/ui/src/components/chat/ChatInput.tsx
-index 32e607eb..943903a4 100644
+index 924fcbfa..4bd37619 100644
 --- a/packages/ui/src/components/chat/ChatInput.tsx
 +++ b/packages/ui/src/components/chat/ChatInput.tsx
-@@ -1895,7 +1895,19 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
+@@ -1902,7 +1902,19 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
              }
          }
  
@@ -23,7 +23,7 @@ index 32e607eb..943903a4 100644
  
          // Build the primary message (first part) and additional parts
          let primaryText = '';
-@@ -2354,6 +2366,18 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
+@@ -2399,6 +2411,18 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                  return;
              }
  
@@ -43,10 +43,10 @@ index 32e607eb..943903a4 100644
                  useInputStore.getState().setAttachedFiles(allAttachments);
              }
 diff --git a/packages/ui/src/sync/session-ui-store.test.js b/packages/ui/src/sync/session-ui-store.test.js
-index 276385a0..65e2c7d0 100644
+index 725cc36e..6708f504 100644
 --- a/packages/ui/src/sync/session-ui-store.test.js
 +++ b/packages/ui/src/sync/session-ui-store.test.js
-@@ -382,3 +382,96 @@ describe('routeMessage skill invocation', () => {
+@@ -411,3 +411,96 @@ describe('routeMessage skill invocation', () => {
      expect(sendCommandCalls).toHaveLength(0);
    });
  });
@@ -144,10 +144,10 @@ index 276385a0..65e2c7d0 100644
 +  });
 +});
 diff --git a/packages/ui/src/sync/session-ui-store.ts b/packages/ui/src/sync/session-ui-store.ts
-index aa9d6e57..507b6b68 100644
+index e4f92def..379a545d 100644
 --- a/packages/ui/src/sync/session-ui-store.ts
 +++ b/packages/ui/src/sync/session-ui-store.ts
-@@ -168,6 +168,12 @@ export function routeMessage(params: {
+@@ -173,6 +173,12 @@ export function routeMessage(params: {
  type SendMessageOptions = {
    sessionId?: string
    delivery?: 'steer'
@@ -160,8 +160,8 @@ index aa9d6e57..507b6b68 100644
  }
  
  type AssistantMessageSessionExecution = {
-@@ -1028,7 +1034,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
-     const trimmedAgent = typeof agent === "string" && agent.trim().length > 0 ? agent.trim() : undefined
+@@ -1058,7 +1064,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
+     }
  
      // ---- New session from draft ----
 -    if (!options?.sessionId && draft?.open) {
@@ -178,7 +178,7 @@ index aa9d6e57..507b6b68 100644
        const createdDraftSession = await materializeOpenDraftSession({
          providerID,
          modelID,
-@@ -1131,8 +1146,14 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
+@@ -1162,8 +1177,14 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
        filename: a.filename,
      }))
  

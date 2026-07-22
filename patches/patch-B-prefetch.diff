@@ -1,5 +1,5 @@
 diff --git a/packages/ui/src/sync/use-sync.ts b/packages/ui/src/sync/use-sync.ts
-index a53ebd69..3b04e169 100644
+index 9a50ad01..bd28b10c 100644
 --- a/packages/ui/src/sync/use-sync.ts
 +++ b/packages/ui/src/sync/use-sync.ts
 @@ -26,6 +26,11 @@ const INITIAL_MESSAGE_PAGE_SIZE = 50
@@ -14,7 +14,7 @@ index a53ebd69..3b04e169 100644
  const INITIAL_PAGE_EXPANSION_LIMITS = [100, 150] as const
  const VSCODE_INITIAL_PAGE_EXPANSION_LIMITS = [50, 80, 120] as const
  const MAX_SEEN_DIRS = 30
-@@ -478,10 +483,11 @@ export function useSync() {
+@@ -489,10 +494,11 @@ export function useSync() {
            complete: committed.complete,
            loading: false,
          })
