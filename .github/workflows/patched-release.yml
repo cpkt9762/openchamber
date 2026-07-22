@@ -111,11 +111,11 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
-          git fetch --depth=1 upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
           git checkout -B build-patched "refs/tags/${UPSTREAM_TAG}"
           echo "Building on: $(git log -1 --oneline)"
 
-      - name: Apply patches (git apply)
+      - name: Apply patches (git apply --3way)
         run: |
           set -uo pipefail
           echo "stage=apply" >> "$GITHUB_ENV"
@@ -124,7 +124,7 @@ jobs:
           for p in $(ls "$RUNNER_TEMP"/patches/*.diff | sort); do
             name="$(basename "$p")"
             echo "== applying $name =="
-            if git apply "$p"; then
+            if git apply --3way "$p"; then
               echo "  ok"
             else
               FAILED=1
@@ -132,7 +132,7 @@ jobs:
                 echo "## Patch failed to apply: \`$name\` (onto ${UPSTREAM_TAG})"
                 echo
                 echo '```'
-                git apply "$p" 2>&1 | head -80 || true
+                git apply --3way "$p" 2>&1 | head -80 || true
                 echo '```'
               } >> "$RUNNER_TEMP/conflict.md"
               git checkout -- . 2>/dev/null || true
