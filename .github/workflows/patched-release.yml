@@ -1,0 +1,267 @@
+name: Patched Release
+
+# Rebuilds this fork's custom-patched OpenChamber whenever upstream ships a new
+# release, then publishes a "<upstream>-patched" GitHub release with the macOS
+# arm64 artifacts (ad-hoc signed — no Apple Developer cert needed).
+#
+# The local patches live in patches/*.diff and are applied with `git apply
+# --3way` onto a fresh checkout of the upstream release tag. If ANY patch fails
+# to apply, or the patched tree fails type-check / tests, the build is aborted
+# and an AI-drafted issue (via the user's Codex relay) is opened instead of
+# shipping a bad build. Nothing is auto-resolved.
+#
+# Required repo config (already set):
+#   secret  CODEX_API_KEY   - bearer token for the Codex relay
+#   var     CODEX_BASE_URL   - OpenAI-compatible base URL (…/v1)
+#   var     CODEX_MODEL      - model id used to draft conflict issues
+
+on:
+  schedule:
+    - cron: '0 18 * * *' # daily @ 18:00 UTC (02:00 Asia/Shanghai)
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag to build (blank = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if the patched release already exists'
+        type: boolean
+        default: false
+      runner:
+        description: 'macOS runner'
+        type: choice
+        options:
+          - 'macos-15'
+          - 'macos-26'
+        default: 'macos-15'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: patched-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: openchamber/openchamber
+
+jobs:
+  detect:
+    name: Detect upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.pick.outputs.upstream_tag }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+    steps:
+      - name: Resolve upstream tag and build decision
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ github.event.inputs.upstream_ref }}
+          INPUT_FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REF:-}" ]; then
+            TAG="$INPUT_REF"
+          else
+            TAG="$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q .tagName)"
+          fi
+          [ -n "$TAG" ] || { echo "::error::could not resolve upstream tag"; exit 1; }
+          echo "Upstream latest: $TAG"
+          echo "upstream_tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "${INPUT_FORCE:-false}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "${TAG}-patched" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Patched release ${TAG}-patched already exists; nothing to do."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    name: Build & release patched app
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true'
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_TAG: ${{ needs.detect.outputs.upstream_tag }}
+      CODEX_BASE_URL: ${{ vars.CODEX_BASE_URL }}
+      CODEX_MODEL: ${{ vars.CODEX_MODEL }}
+      CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      ELECTRON_BUILDER_ARCH: arm64
+    steps:
+      - name: Checkout fork (default branch = patches source)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Stage patches into runner temp
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/patches"
+          cp patches/*.diff "$RUNNER_TEMP/patches/"
+          echo "Patches to apply:"
+          ls -1 "$RUNNER_TEMP/patches"
+
+      - name: Checkout upstream release tag
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
+          git fetch --depth=1 upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          git checkout -B build-patched "refs/tags/${UPSTREAM_TAG}"
+          echo "Building on: $(git log -1 --oneline)"
+
+      - name: Apply patches (git apply --3way)
+        run: |
+          set -uo pipefail
+          echo "stage=apply" >> "$GITHUB_ENV"
+          : > "$RUNNER_TEMP/conflict.md"
+          FAILED=0
+          for p in $(ls "$RUNNER_TEMP"/patches/*.diff | sort); do
+            name="$(basename "$p")"
+            echo "== applying $name =="
+            if git apply --3way "$p"; then
+              echo "  ok"
+            else
+              FAILED=1
+              {
+                echo "## Patch failed to apply: \`$name\` (onto ${UPSTREAM_TAG})"
+                echo
+                echo '```'
+                git apply --3way "$p" 2>&1 | head -80 || true
+                echo '```'
+              } >> "$RUNNER_TEMP/conflict.md"
+              git checkout -- . 2>/dev/null || true
+              git clean -fdq 2>/dev/null || true
+              git checkout -B build-patched "refs/tags/${UPSTREAM_TAG}" 2>/dev/null || true
+            fi
+          done
+          if [ "$FAILED" = "1" ]; then
+            echo "::error::One or more patches failed to apply on ${UPSTREAM_TAG}"
+            exit 1
+          fi
+
+      - name: Setup bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          echo "stage=install" >> "$GITHUB_ENV"
+          bun install --frozen-lockfile || bun install
+
+      - name: Type-check patched tree
+        run: |
+          set -euo pipefail
+          echo "stage=type-check" >> "$GITHUB_ENV"
+          bun run type-check 2>&1 | tee "$RUNNER_TEMP/type-check.log"
+
+      - name: Test patched code
+        run: |
+          set -euo pipefail
+          echo "stage=test" >> "$GITHUB_ENV"
+          cd packages/ui
+          bun test src/sync/session-ui-store.test.js 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Build Electron app (arm64, ad-hoc)
+        working-directory: packages/electron
+        run: |
+          set -euo pipefail
+          echo "stage=build" >> "$GITHUB_ENV"
+          bun run build:web-assets
+          bun run prepare:opencode-cli
+          bun run bundle:main
+          bun run rebuild:native
+          ./node_modules/.bin/electron-builder --mac --arm64 --publish=never 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          echo "stage=collect" >> "$GITHUB_ENV"
+          mkdir -p artifacts
+          cp packages/electron/dist/*.dmg artifacts/ 2>/dev/null || true
+          cp packages/electron/dist/*-mac-*.zip artifacts/ 2>/dev/null || true
+          echo "Artifacts:"
+          ls -la artifacts
+          test -n "$(ls -A artifacts 2>/dev/null)" || { echo "::error::no build artifacts produced"; exit 1; }
+
+      - name: Publish patched release
+        run: |
+          set -euo pipefail
+          echo "stage=release" >> "$GITHUB_ENV"
+          TAG="${UPSTREAM_TAG}-patched"
+          {
+            printf 'Auto-built from upstream **%s** with this fork'\''s local patches applied:\n\n' "$UPSTREAM_TAG"
+            for p in $(ls "$RUNNER_TEMP"/patches/*.diff | sort); do printf -- '- `%s`\n' "$(basename "$p")"; done
+            printf '\nUpstream release: https://github.com/%s/releases/tag/%s\n' "$UPSTREAM_REPO" "$UPSTREAM_TAG"
+            printf '\n> Ad-hoc signed. After install run: `xattr -cr /Applications/OpenChamber.app`\n'
+          } > "$RUNNER_TEMP/notes.md"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --repo "${{ github.repository }}" \
+              --title "OpenChamber $TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          echo "::notice::Published $TAG"
+
+      - name: Draft failure issue via Codex relay
+        if: failure()
+        run: |
+          set -uo pipefail
+          STAGE="${stage:-unknown}"
+          CTX="$RUNNER_TEMP/conflict.md"
+          [ -f "$CTX" ] || echo "Build failed at stage: ${STAGE} (see workflow logs)." > "$CTX"
+          for L in type-check test build; do
+            if [ -f "$RUNNER_TEMP/$L.log" ]; then
+              { echo; echo "### ${L} log (tail)"; echo '```'; tail -n 60 "$RUNNER_TEMP/$L.log"; echo '```'; } >> "$CTX"
+            fi
+          done
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          CONTEXT="$(cat "$CTX")"
+          TITLE="auto-patch build failed for ${UPSTREAM_TAG} (stage: ${STAGE})"
+          BODY=""
+          if [ -n "${CODEX_API_KEY:-}" ] && [ -n "${CODEX_BASE_URL:-}" ]; then
+            REQ="$(jq -n \
+              --arg model "${CODEX_MODEL:-gpt-5.2-codex}" \
+              --arg ctx "$CONTEXT" \
+              --arg tag "$UPSTREAM_TAG" \
+              --arg stage "$STAGE" '{
+                model: $model,
+                messages: [
+                  {role:"system", content:"You are a release engineer for a downstream fork that maintains local patches (patches/*.diff) re-applied onto each new upstream release. When a patch fails to apply, or the patched build fails type-check/tests, write a concise, actionable GitHub issue in Markdown: what failed, which patch/files are involved, the likely cause, and concrete steps to re-port the patch onto the new upstream tag. Under 350 words. No preamble."},
+                  {role:"user", content: ("Upstream tag: " + $tag + "\nFailed stage: " + $stage + "\n\nContext:\n" + $ctx)}
+                ]
+              }')"
+            RESP="$(curl -sS --max-time 90 "${CODEX_BASE_URL%/}/chat/completions" \
+              -H "Authorization: Bearer ${CODEX_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "$REQ" || true)"
+            BODY="$(printf '%s' "$RESP" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)"
+          fi
+          if [ -z "$BODY" ]; then
+            BODY="$(printf 'Automated patch build failed at stage **%s** for upstream **%s**.\n\n(Codex draft unavailable — see the run logs.)' "$STAGE" "$UPSTREAM_TAG")"
+          fi
+          {
+            printf '%s\n\n' "$BODY"
+            printf 'Workflow run: %s\n\n' "$RUN_URL"
+            printf -- '---\n<details><summary>Raw failure context</summary>\n\n%s\n\n</details>\n' "$CONTEXT"
+          } > "$RUNNER_TEMP/issue.md"
+          EXIST="$(gh issue list --repo "${{ github.repository }}" --state open --search "${UPSTREAM_TAG} auto-patch in:title" --json number -q '.[0].number' 2>/dev/null || true)"
+          if [ -n "$EXIST" ]; then
+            gh issue comment "$EXIST" --repo "${{ github.repository }}" --body-file "$RUNNER_TEMP/issue.md" || true
+            echo "::notice::commented on existing issue #$EXIST"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file "$RUNNER_TEMP/issue.md" || true
+            echo "::notice::opened new conflict issue"
+          fi
