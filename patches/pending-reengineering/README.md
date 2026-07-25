@@ -21,9 +21,12 @@ Retired as of upstream v1.16.3.
   `limit: Math.min(state.limit, 150)`.
 
 ## patch-D-tray-frontboard-deadlock-hardening.diff (electron tray)
-Needs re-engineering against v1.16.3.
+Re-engineered for upstream v1.16.3 and moved back to top-level auto-apply as
+`patches/patch-D-tray-frontboard-deadlock-hardening.diff`.
 
-- v1.16.3's `main.mjs` already contains `trayFocusListener` (state + add/remove),
-  so parts of D landed/overlap upstream.
-- Only the still-missing pieces (e.g. the `lastDockBadgeCount` dock-badge diffing)
-  should be re-ported; the tray listener parts must not be duplicated.
+- Re-ported only the still-missing tray protections: macOS 26+ static busy icon,
+  older-macOS 250 ms animation cadence, `Tray.setImage()` identity dedupe,
+  tooltip/menu semantic diffing, burst snapshot coalescing, dock badge dedupe,
+  and timer/cache cleanup on destroy.
+- Did not duplicate `trayFocusListener`; v1.16.3 already contains that lifecycle
+  state and add/remove handling in `main.mjs`.

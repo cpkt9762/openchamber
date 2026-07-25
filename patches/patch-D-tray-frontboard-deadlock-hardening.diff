@@ -1,0 +1,524 @@
+diff --git a/packages/electron/main.mjs b/packages/electron/main.mjs
+index fcddf8d2..0ee6bd72 100644
+--- a/packages/electron/main.mjs
++++ b/packages/electron/main.mjs
+@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
+ import updaterPkg from 'electron-updater';
+ import { ElectronSshManager } from './ssh-manager.mjs';
+ import { createTrayController } from './tray.mjs';
++import { updateDockBadgeCount } from './tray-dock-badge.mjs';
+ import { resolveManagedOpenCodeCwd } from './opencode-cwd.mjs';
+ import { sanitizeRuntimeRequestHeaders } from './runtime-request-headers.mjs';
+ import { assertUpdaterCapability } from './updater-capability.mjs';
+@@ -216,6 +217,7 @@ const state = {
+   sshLogs: new Map(),
+   trayController: null,
+   trayFocusListener: null,
++  lastDockBadgeCount: -1,
+   lastFocusedWindowId: null,
+   keepAwakeBlockerId: null,
+ };
+@@ -3666,11 +3668,7 @@ const handleInvoke = async (browserWindow, command, args = {}) => {
+       // Dock badge: count of chats with unseen activity (0 = cleared, also when
+       // the user disabled the badge). setBadgeCount drives the macOS dock badge.
+       try {
+-        const rawCount = args && typeof args.dockBadgeCount === 'number' ? args.dockBadgeCount : 0;
+-        const badgeCount = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+-        if (typeof app.setBadgeCount === 'function') {
+-          app.setBadgeCount(badgeCount);
+-        }
++        updateDockBadgeCount(app, state, args);
+       } catch (error) {
+         log.warn('[electron] dock badge update failed', error);
+       }
+@@ -4702,6 +4700,7 @@ const setupTray = () => {
+     state.trayController = createTrayController({
+       ...assets,
+       onAction: (action) => { void dispatchTrayAction(action); },
++      onError: (error) => log.warn('[electron] tray update failed', error),
+     });
+     // Seed an empty snapshot so the icon appears immediately; the renderer
+     // pushes the real state once the sync stores are mounted.
+diff --git a/packages/electron/tray-dock-badge.mjs b/packages/electron/tray-dock-badge.mjs
+new file mode 100644
+index 00000000..9bf609e9
+--- /dev/null
++++ b/packages/electron/tray-dock-badge.mjs
+@@ -0,0 +1,13 @@
++export const normalizeDockBadgeCount = (args) => {
++  const rawCount = args && typeof args.dockBadgeCount === 'number' ? args.dockBadgeCount : 0;
++  return Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
++};
++
++export const updateDockBadgeCount = (app, state, args) => {
++  const badgeCount = normalizeDockBadgeCount(args);
++  if (typeof app.setBadgeCount === 'function' && badgeCount !== state.lastDockBadgeCount) {
++    app.setBadgeCount(badgeCount);
++    state.lastDockBadgeCount = badgeCount;
++  }
++  return badgeCount;
++};
+diff --git a/packages/electron/tray-dock-badge.test.mjs b/packages/electron/tray-dock-badge.test.mjs
+new file mode 100644
+index 00000000..3d0c29d7
+--- /dev/null
++++ b/packages/electron/tray-dock-badge.test.mjs
+@@ -0,0 +1,18 @@
++import { describe, expect, test } from 'bun:test';
++import { updateDockBadgeCount } from './tray-dock-badge.mjs';
++
++describe('dock badge update deduplication', () => {
++  test('unchanged dock badge counts do not call setBadgeCount again', () => {
++    const calls = [];
++    const app = { setBadgeCount: (count) => calls.push(count) };
++    const state = { lastDockBadgeCount: -1 };
++
++    expect(updateDockBadgeCount(app, state, { dockBadgeCount: 3.8 })).toBe(3);
++    expect(updateDockBadgeCount(app, state, { dockBadgeCount: 3 })).toBe(3);
++    expect(updateDockBadgeCount(app, state, { dockBadgeCount: Number.NaN })).toBe(0);
++    expect(updateDockBadgeCount(app, state, { dockBadgeCount: -4 })).toBe(0);
++
++    expect(calls).toEqual([3, 0]);
++    expect(state.lastDockBadgeCount).toBe(0);
++  });
++});
+diff --git a/packages/electron/tray.mjs b/packages/electron/tray.mjs
+index 51cc251b..3c7d3f4f 100644
+--- a/packages/electron/tray.mjs
++++ b/packages/electron/tray.mjs
+@@ -82,10 +82,51 @@ const computeTooltip = (counts, sessionCount) => {
+   return `OpenChamber — ${sessionCount} session${sessionCount === 1 ? '' : 's'}${suffix}`;
+ };
+ 
+-// Frame cadence for the "breathing" busy animation. With the eased frame set
+-// (denser near the extremes) a slower tick reads as a calm, continuous glow
+-// rather than a snappy blink.
+-const ANIM_INTERVAL_MS = 75;
++const computeMenuSignature = (snapshot) => {
++  const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
++  const approvals = Array.isArray(snapshot.approvals) ? snapshot.approvals : [];
++  const usage = snapshot.usage && typeof snapshot.usage === 'object' ? snapshot.usage : null;
++  const usageGroups = usage && Array.isArray(usage.groups) ? usage.groups : [];
++  return JSON.stringify({
++    header: typeof snapshot.instanceName === 'string' ? snapshot.instanceName.trim() : '',
++    approvals: approvals.map((approval) => [
++      approval.kind,
++      approval.id,
++      approval.sessionId,
++      approval.sessionTitle || '',
++      approval.label || '',
++      approval.directory || '',
++    ]),
++    sessions: sessions.map((session) => [
++      session.id,
++      session.title || '',
++      session.subtitle || '',
++      statusIconKey(session),
++      session.directory || '',
++    ]),
++    usage: usage
++      ? {
++          mode: usage.mode,
++          groups: usageGroups.map((group) => [
++            group.provider,
++            group.status || '',
++            (Array.isArray(group.rows) ? group.rows : []).map((row) => [row.label, row.value]),
++          ]),
++        }
++      : null,
++  });
++};
++
++export const isMacOS26OrNewer = (systemVersion = process.getSystemVersion?.()) => {
++  const major = parseInt(String(systemVersion ?? '').split('.')[0], 10);
++  return !Number.isFinite(major) || major >= 26;
++};
++
++// Frame cadence for the "breathing" busy animation. Kept deliberately slow:
++// every tray.setImage() is a native menu-bar mutation, so older macOS keeps a
++// calmer cadence while macOS 26+ uses a static busy frame.
++const ANIM_INTERVAL_MS = 250;
++const COMMIT_INTERVAL_MS = 250;
+ 
+ const toTemplateImage = (p) => {
+   const image = nativeImage.createFromPath(p);
+@@ -96,15 +137,20 @@ const toTemplateImage = (p) => {
+ // idleIconPath: plain outline (calm state). unseenIconPath: statically filled
+ // (a finished session left unread). breathIconPaths: eased outline→fill frames
+ // the busy state ping-pongs through.
+-export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconPaths, statusIconPaths, onAction }) => {
++export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconPaths, statusIconPaths, onAction, onError }) => {
+   let tray = null;
+   let lastTitle = null;
++  let lastTooltip = null;
++  let lastMenuSignature = null;
++  let lastImage = null;
+ 
+   // macOS auto-picks the @2x file next to each path and tints the alpha.
+   // Windows uses the regular app icon and ignores template tinting.
+   const idleFrame = toTemplateImage(idleIconPath);
+   const unseenFrame = toTemplateImage(unseenIconPath);
+   const breathFrames = breathIconPaths.map(toTemplateImage);
++  const busyStaticFrame = breathFrames[breathFrames.length - 1] || breathFrames[0] || idleFrame;
++  const animateBusy = isMac && !isMacOS26OrNewer() && breathFrames.length > 1;
+   // Per-row status icons (template images, tinted + vertically centred by macOS).
+   const statusIcons = {};
+   for (const [key, p] of Object.entries(statusIconPaths || {})) {
+@@ -116,6 +162,13 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+   let animIndex = 0;
+   let animDir = 1;
+ 
++  const setTrayImage = (image) => {
++    if (!tray || tray.isDestroyed?.()) return;
++    if (image === lastImage) return;
++    lastImage = image;
++    tray.setImage(image);
++  };
++
+   const stopAnim = () => {
+     if (animTimer) {
+       clearInterval(animTimer);
+@@ -130,7 +183,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+     animDir = 1;
+     animTimer = setInterval(() => {
+       if (!tray || tray.isDestroyed?.()) return;
+-      tray.setImage(breathFrames[animIndex] || idleFrame);
++      setTrayImage(breathFrames[animIndex] || idleFrame);
+       // Ping-pong for a seamless, infinite in-and-out breath.
+       animIndex += animDir;
+       if (animIndex >= breathFrames.length - 1) { animIndex = breathFrames.length - 1; animDir = -1; }
+@@ -143,14 +196,17 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+     iconState = nextState;
+     if (!tray || tray.isDestroyed?.()) return;
+     if (nextState === 'busy') {
+-      if (breathFrames.length > 1) startAnim();
+-      else tray.setImage(breathFrames[0] || idleFrame);
++      if (animateBusy) startAnim();
++      else {
++        stopAnim();
++        setTrayImage(busyStaticFrame);
++      }
+     } else if (nextState === 'unseen') {
+       stopAnim();
+-      tray.setImage(unseenFrame);
++      setTrayImage(unseenFrame);
+     } else {
+       stopAnim();
+-      tray.setImage(idleFrame);
++      setTrayImage(idleFrame);
+     }
+   };
+ 
+@@ -274,8 +330,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+     return Menu.buildFromTemplate(template);
+   };
+ 
+-  const update = (rawSnapshot) => {
+-    const snapshot = rawSnapshot && typeof rawSnapshot === 'object' ? rawSnapshot : {};
++  const applySnapshot = (snapshot) => {
+     const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+     const approvals = Array.isArray(snapshot.approvals) ? snapshot.approvals : [];
+ 
+@@ -293,17 +348,75 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+       lastTitle = title;
+     }
+     applyIconState(computeIconState(counts));
+-    widget.setToolTip(computeTooltip(counts, sessions.length));
+-    widget.setContextMenu(buildMenu(snapshot));
++
++    const tooltip = computeTooltip(counts, sessions.length);
++    if (tooltip !== lastTooltip) {
++      widget.setToolTip(tooltip);
++      lastTooltip = tooltip;
++    }
++
++    const menuSignature = computeMenuSignature(snapshot);
++    if (menuSignature !== lastMenuSignature) {
++      widget.setContextMenu(buildMenu(snapshot));
++      lastMenuSignature = menuSignature;
++    }
++  };
++
++  let pendingSnapshot = null;
++  let hasPendingSnapshot = false;
++  let commitTimer = null;
++
++  const reportError = (error) => {
++    if (typeof onError !== 'function') return;
++    try {
++      onError(error);
++    } catch {
++      // Ignore reporter failures; tray updates must never crash the app.
++    }
++  };
++
++  const flushCommit = () => {
++    commitTimer = null;
++    if (!hasPendingSnapshot) return;
++    hasPendingSnapshot = false;
++    const snapshot = pendingSnapshot;
++    pendingSnapshot = null;
++    try {
++      applySnapshot(snapshot);
++    } catch (error) {
++      reportError(error);
++    } finally {
++      commitTimer = setTimeout(flushCommit, COMMIT_INTERVAL_MS);
++    }
++  };
++
++  const update = (rawSnapshot) => {
++    const snapshot = rawSnapshot && typeof rawSnapshot === 'object' ? rawSnapshot : {};
++    if (!commitTimer) {
++      applySnapshot(snapshot);
++      commitTimer = setTimeout(flushCommit, COMMIT_INTERVAL_MS);
++      return;
++    }
++    pendingSnapshot = snapshot;
++    hasPendingSnapshot = true;
+   };
+ 
+   const destroy = () => {
+     stopAnim();
++    if (commitTimer) {
++      clearTimeout(commitTimer);
++      commitTimer = null;
++    }
++    pendingSnapshot = null;
++    hasPendingSnapshot = false;
+     if (tray && !tray.isDestroyed?.()) {
+       tray.destroy();
+     }
+     tray = null;
+     lastTitle = null;
++    lastTooltip = null;
++    lastMenuSignature = null;
++    lastImage = null;
+     iconState = null;
+   };
+ 
+diff --git a/packages/electron/tray.test.mjs b/packages/electron/tray.test.mjs
+new file mode 100644
+index 00000000..88550e29
+--- /dev/null
++++ b/packages/electron/tray.test.mjs
+@@ -0,0 +1,219 @@
++import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
++
++const originalPlatform = process.platform;
++const originalSystemVersion = process.getSystemVersion;
++
++const setPlatform = (platform) => {
++  Object.defineProperty(process, 'platform', {
++    value: platform,
++    configurable: true,
++    enumerable: true,
++    writable: true,
++  });
++};
++
++const restoreProcess = () => {
++  setPlatform(originalPlatform);
++  if (originalSystemVersion === undefined) {
++    delete process.getSystemVersion;
++  } else {
++    process.getSystemVersion = originalSystemVersion;
++  }
++};
++
++const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++
++const createElectronMock = (options = {}) => {
++  const trayInstances = [];
++  const menuTemplates = [];
++  const images = new Map();
++
++  class FakeTray {
++    constructor(image) {
++      this.initialImage = image;
++      this.destroyed = false;
++      this.setImageCalls = [];
++      this.setToolTipCalls = [];
++      this.setContextMenuCalls = [];
++      this.setTitleCalls = [];
++      this.ignoreDoubleClickCalls = [];
++      this.listeners = [];
++      trayInstances.push(this);
++    }
++
++    isDestroyed() {
++      return this.destroyed;
++    }
++
++    setIgnoreDoubleClickEvents(value) {
++      this.ignoreDoubleClickCalls.push(value);
++    }
++
++    on(event, callback) {
++      this.listeners.push({ event, callback });
++    }
++
++    setImage(image) {
++      this.setImageCalls.push(image);
++    }
++
++    setToolTip(value) {
++      this.setToolTipCalls.push(value);
++    }
++
++    setContextMenu(value) {
++      this.setContextMenuCalls.push(value);
++    }
++
++    setTitle(value) {
++      this.setTitleCalls.push(value);
++    }
++
++    destroy() {
++      this.destroyed = true;
++    }
++  }
++
++  const getImage = (path) => {
++    if (!images.has(path)) {
++      images.set(path, {
++        path,
++        templateValues: [],
++        setTemplateImage(value) {
++          this.templateValues.push(value);
++        },
++      });
++    }
++    return images.get(path);
++  };
++
++  mock.module('electron', () => ({
++    Tray: FakeTray,
++    Menu: {
++      buildFromTemplate(template) {
++        if (options.throwForHeader && template[0]?.label === options.throwForHeader) {
++          throw new Error(`menu failed for ${options.throwForHeader}`);
++        }
++        menuTemplates.push(template);
++        return { template };
++      },
++    },
++    nativeImage: {
++      createFromPath: getImage,
++    },
++  }));
++
++  return { trayInstances, menuTemplates, images };
++};
++
++const importTrayModule = async () => import(`./tray.mjs?tray-test=${Date.now()}-${Math.random()}`);
++
++const createController = async (options = {}) => {
++  const { createTrayController } = await importTrayModule();
++  return createTrayController({
++    idleIconPath: 'idle.png',
++    unseenIconPath: 'unseen.png',
++    breathIconPaths: ['busy-0.png', 'busy-1.png', 'busy-2.png'],
++    statusIconPaths: {
++      busy: 'status-busy.png',
++      retry: 'status-retry.png',
++      error: 'status-error.png',
++      unseen: 'status-unseen.png',
++      blank: 'status-blank.png',
++    },
++    onAction: () => {},
++    ...options,
++  });
++};
++
++beforeEach(() => {
++  setPlatform('darwin');
++  process.getSystemVersion = () => '26.0.0';
++});
++
++afterEach(() => {
++  restoreProcess();
++});
++
++describe('tray FrontBoardServices hardening', () => {
++  test('parses macOS 26 and unknown system versions as animation-disabled versions', async () => {
++    createElectronMock();
++    const { isMacOS26OrNewer } = await importTrayModule();
++
++    expect(isMacOS26OrNewer('25.6.1')).toBe(false);
++    expect(isMacOS26OrNewer('26.0.0')).toBe(true);
++    expect(isMacOS26OrNewer('27.1')).toBe(true);
++    expect(isMacOS26OrNewer('')).toBe(true);
++  });
++
++  test('macOS 26 busy state uses one static image instead of repeated animation swaps', async () => {
++    const electron = createElectronMock();
++    const controller = await createController();
++
++    controller.update({
++      sessions: [{ id: 's1', title: 'Working', status: 'busy', directory: '/tmp/project' }],
++      approvals: [],
++    });
++    await delay(360);
++
++    const tray = electron.trayInstances[0];
++    expect(tray.setImageCalls.map((image) => image.path)).toEqual(['busy-2.png']);
++
++    controller.destroy();
++  });
++
++  test('identical snapshots do not repeat native tooltip, menu, or image mutations', async () => {
++    const electron = createElectronMock();
++    const controller = await createController();
++    const snapshot = {
++      instanceName: 'Local',
++      sessions: [{ id: 's1', title: 'Done', status: 'idle', unseen: 1, directory: '/tmp/project' }],
++      approvals: [],
++    };
++
++    controller.update(snapshot);
++    await delay(280);
++    controller.update({ ...snapshot, dockBadgeCount: 3 });
++    await delay(280);
++
++    const tray = electron.trayInstances[0];
++    expect(tray.setToolTipCalls).toHaveLength(1);
++    expect(tray.setContextMenuCalls).toHaveLength(1);
++    expect(tray.setImageCalls.map((image) => image.path)).toEqual(['unseen.png']);
++
++    controller.destroy();
++  });
++
++  test('burst updates collapse to the latest trailing snapshot', async () => {
++    const electron = createElectronMock();
++    const controller = await createController();
++
++    controller.update({ sessions: [], approvals: [], instanceName: 'Start' });
++    controller.update({ sessions: [{ id: 's1', title: 'First', status: 'idle', directory: '/tmp/a' }], approvals: [], instanceName: 'First' });
++    controller.update({ sessions: [{ id: 's2', title: 'Latest', status: 'idle', directory: '/tmp/b' }], approvals: [], instanceName: 'Latest' });
++    await delay(320);
++
++    expect(electron.menuTemplates).toHaveLength(2);
++    expect(electron.menuTemplates.at(-1)[0].label).toBe('Latest');
++    expect(electron.menuTemplates.at(-1).some((item) => item.label === 'First')).toBe(false);
++    expect(electron.menuTemplates.at(-1).some((item) => item.label === 'Latest')).toBe(true);
++
++    controller.destroy();
++  });
++
++  test('coalesced trailing snapshot failures are contained and reported', async () => {
++    createElectronMock({ throwForHeader: 'Boom' });
++    const errors = [];
++    const controller = await createController({ onError: (error) => errors.push(error) });
++
++    controller.update({ sessions: [], approvals: [], instanceName: 'Start' });
++    controller.update({ sessions: [], approvals: [], instanceName: 'Boom' });
++    await delay(320);
++    controller.update({ sessions: [], approvals: [], instanceName: 'Recovered' });
++    await delay(320);
++
++    expect(errors.map((error) => error.message)).toEqual(['menu failed for Boom']);
++
++    controller.destroy();
++  });
++});
