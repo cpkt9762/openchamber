@@ -169,8 +169,10 @@ jobs:
         run: |
           set -euo pipefail
           echo "stage=test" >> "$GITHUB_ENV"
-          cd packages/ui
-          bun test src/sync/session-ui-store.test.js 2>&1 | tee "$RUNNER_TEMP/test.log"
+          {
+            bun test packages/ui/src/sync/session-ui-store.test.js
+            bun test packages/electron/tray.test.mjs packages/electron/tray-dock-badge.test.mjs
+          } 2>&1 | tee "$RUNNER_TEMP/test.log"
 
       - name: Build Electron app (arm64, ad-hoc)
         working-directory: packages/electron
