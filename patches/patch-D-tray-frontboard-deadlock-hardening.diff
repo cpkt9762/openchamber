@@ -1,5 +1,5 @@
 diff --git a/packages/electron/main.mjs b/packages/electron/main.mjs
-index fcddf8d2..0ee6bd72 100644
+index ccf988fd..3b417c74 100644
 --- a/packages/electron/main.mjs
 +++ b/packages/electron/main.mjs
 @@ -12,6 +12,7 @@ import { promisify } from 'node:util';
@@ -10,7 +10,7 @@ index fcddf8d2..0ee6bd72 100644
  import { resolveManagedOpenCodeCwd } from './opencode-cwd.mjs';
  import { sanitizeRuntimeRequestHeaders } from './runtime-request-headers.mjs';
  import { assertUpdaterCapability } from './updater-capability.mjs';
-@@ -216,6 +217,7 @@ const state = {
+@@ -230,6 +231,7 @@ const state = {
    sshLogs: new Map(),
    trayController: null,
    trayFocusListener: null,
@@ -18,7 +18,7 @@ index fcddf8d2..0ee6bd72 100644
    lastFocusedWindowId: null,
    keepAwakeBlockerId: null,
  };
-@@ -3666,11 +3668,7 @@ const handleInvoke = async (browserWindow, command, args = {}) => {
+@@ -3783,11 +3785,7 @@ const handleInvoke = async (browserWindow, command, args = {}) => {
        // Dock badge: count of chats with unseen activity (0 = cleared, also when
        // the user disabled the badge). setBadgeCount drives the macOS dock badge.
        try {
@@ -31,7 +31,7 @@ index fcddf8d2..0ee6bd72 100644
        } catch (error) {
          log.warn('[electron] dock badge update failed', error);
        }
-@@ -4702,6 +4700,7 @@ const setupTray = () => {
+@@ -4854,6 +4852,7 @@ const setupTray = () => {
      state.trayController = createTrayController({
        ...assets,
        onAction: (action) => { void dispatchTrayAction(action); },
@@ -83,10 +83,10 @@ index 00000000..3d0c29d7
 +  });
 +});
 diff --git a/packages/electron/tray.mjs b/packages/electron/tray.mjs
-index 51cc251b..3c7d3f4f 100644
+index 2fbc5b3a..b6b963d4 100644
 --- a/packages/electron/tray.mjs
 +++ b/packages/electron/tray.mjs
-@@ -82,10 +82,51 @@ const computeTooltip = (counts, sessionCount) => {
+@@ -86,10 +86,51 @@ const computeTooltip = (counts, sessionCount) => {
    return `OpenChamber — ${sessionCount} session${sessionCount === 1 ? '' : 's'}${suffix}`;
  };
  
@@ -141,8 +141,8 @@ index 51cc251b..3c7d3f4f 100644
 +const COMMIT_INTERVAL_MS = 250;
  
  const toTemplateImage = (p) => {
-   const image = nativeImage.createFromPath(p);
-@@ -96,15 +137,20 @@ const toTemplateImage = (p) => {
+   let image = nativeImage.createFromPath(p);
+@@ -111,17 +152,20 @@ const toTemplateImage = (p) => {
  // idleIconPath: plain outline (calm state). unseenIconPath: statically filled
  // (a finished session left unread). breathIconPaths: eased outline→fill frames
  // the busy state ping-pongs through.
@@ -150,7 +150,8 @@ index 51cc251b..3c7d3f4f 100644
 +export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconPaths, statusIconPaths, onAction, onError }) => {
    let tray = null;
    let lastTitle = null;
-+  let lastTooltip = null;
+   let lastTooltip = null;
+-  let lastMenuKey = null;
 +  let lastMenuSignature = null;
 +  let lastImage = null;
  
@@ -164,7 +165,7 @@ index 51cc251b..3c7d3f4f 100644
    // Per-row status icons (template images, tinted + vertically centred by macOS).
    const statusIcons = {};
    for (const [key, p] of Object.entries(statusIconPaths || {})) {
-@@ -116,6 +162,13 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+@@ -133,6 +177,13 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
    let animIndex = 0;
    let animDir = 1;
  
@@ -178,7 +179,7 @@ index 51cc251b..3c7d3f4f 100644
    const stopAnim = () => {
      if (animTimer) {
        clearInterval(animTimer);
-@@ -130,7 +183,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+@@ -147,7 +198,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
      animDir = 1;
      animTimer = setInterval(() => {
        if (!tray || tray.isDestroyed?.()) return;
@@ -187,7 +188,7 @@ index 51cc251b..3c7d3f4f 100644
        // Ping-pong for a seamless, infinite in-and-out breath.
        animIndex += animDir;
        if (animIndex >= breathFrames.length - 1) { animIndex = breathFrames.length - 1; animDir = -1; }
-@@ -143,14 +196,17 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+@@ -160,14 +211,17 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
      iconState = nextState;
      if (!tray || tray.isDestroyed?.()) return;
      if (nextState === 'busy') {
@@ -209,32 +210,49 @@ index 51cc251b..3c7d3f4f 100644
      }
    };
  
-@@ -274,8 +330,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+@@ -310,24 +364,7 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
      return Menu.buildFromTemplate(template);
    };
  
+-  // Lightweight signature of the menu-affecting content — skips nativeImage
+-  // and click handlers that can't be serialized. Cheaper than buildMenu itself.
+-  const menuKey = (snapshot) => {
+-    const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+-    const approvals = Array.isArray(snapshot.approvals) ? snapshot.approvals : [];
+-    const usage = snapshot.usage && typeof snapshot.usage === 'object' ? snapshot.usage : {};
+-    const groups = Array.isArray(usage.groups) ? usage.groups : [];
+-    return JSON.stringify({
+-      h: typeof snapshot.instanceName === 'string' ? snapshot.instanceName : '',
+-      s: sessions.map((s) => `${s.id}|${s.title}|${s.status}|${s.unseen}|${s.hasError}|${s.subtitle}|${s.directory}`),
+-      a: approvals.map((a) => `${a.id}|${a.kind}|${a.sessionId}|${a.sessionTitle}|${a.label}|${a.directory}`),
+-      u: usage.mode || '',
+-      g: groups.map((g) => `${g.provider}|${g.status}|${(Array.isArray(g.rows) ? g.rows : []).map((r) => `${r.label}|${r.value}`).join(',')}`),
+-    });
+-  };
+-
 -  const update = (rawSnapshot) => {
 -    const snapshot = rawSnapshot && typeof rawSnapshot === 'object' ? rawSnapshot : {};
 +  const applySnapshot = (snapshot) => {
      const sessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
      const approvals = Array.isArray(snapshot.approvals) ? snapshot.approvals : [];
  
-@@ -293,17 +348,75 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
+@@ -345,27 +382,75 @@ export const createTrayController = ({ idleIconPath, unseenIconPath, breathIconP
        lastTitle = title;
      }
      applyIconState(computeIconState(counts));
--    widget.setToolTip(computeTooltip(counts, sessions.length));
--    widget.setContextMenu(buildMenu(snapshot));
 +
-+    const tooltip = computeTooltip(counts, sessions.length);
-+    if (tooltip !== lastTooltip) {
-+      widget.setToolTip(tooltip);
-+      lastTooltip = tooltip;
-+    }
+     const tooltip = computeTooltip(counts, sessions.length);
+     if (tooltip !== lastTooltip) {
+       widget.setToolTip(tooltip);
+       lastTooltip = tooltip;
+     }
+-    const key = menuKey(snapshot);
+-    if (key !== lastMenuKey) {
 +
 +    const menuSignature = computeMenuSignature(snapshot);
 +    if (menuSignature !== lastMenuSignature) {
-+      widget.setContextMenu(buildMenu(snapshot));
+       widget.setContextMenu(buildMenu(snapshot));
+-      lastMenuKey = key;
 +      lastMenuSignature = menuSignature;
 +    }
 +  };
@@ -249,9 +267,9 @@ index 51cc251b..3c7d3f4f 100644
 +      onError(error);
 +    } catch {
 +      // Ignore reporter failures; tray updates must never crash the app.
-+    }
-+  };
-+
+     }
+   };
+ 
 +  const flushCommit = () => {
 +    commitTimer = null;
 +    if (!hasPendingSnapshot) return;
@@ -276,8 +294,8 @@ index 51cc251b..3c7d3f4f 100644
 +    }
 +    pendingSnapshot = snapshot;
 +    hasPendingSnapshot = true;
-   };
- 
++  };
++
    const destroy = () => {
      stopAnim();
 +    if (commitTimer) {
@@ -291,7 +309,8 @@ index 51cc251b..3c7d3f4f 100644
      }
      tray = null;
      lastTitle = null;
-+    lastTooltip = null;
+     lastTooltip = null;
+-    lastMenuKey = null;
 +    lastMenuSignature = null;
 +    lastImage = null;
      iconState = null;
@@ -299,10 +318,10 @@ index 51cc251b..3c7d3f4f 100644
  
 diff --git a/packages/electron/tray.test.mjs b/packages/electron/tray.test.mjs
 new file mode 100644
-index 00000000..88550e29
+index 00000000..a81c8503
 --- /dev/null
 +++ b/packages/electron/tray.test.mjs
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,222 @@
 +import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 +
 +const originalPlatform = process.platform;
@@ -384,6 +403,9 @@ index 00000000..88550e29
 +      images.set(path, {
 +        path,
 +        templateValues: [],
++        isEmpty() {
++          return false;
++        },
 +        setTemplateImage(value) {
 +          this.templateValues.push(value);
 +        },

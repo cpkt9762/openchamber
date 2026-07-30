@@ -165,14 +165,58 @@ jobs:
           echo "stage=type-check" >> "$GITHUB_ENV"
           bun run type-check 2>&1 | tee "$RUNNER_TEMP/type-check.log"
 
-      - name: Test patched code
+      - name: Test patched code (baseline-aware)
         run: |
-          set -euo pipefail
+          set -uo pipefail
           echo "stage=test" >> "$GITHUB_ENV"
-          {
-            bun test packages/ui/src/sync/session-ui-store.test.js
-            bun test packages/electron/tray.test.mjs packages/electron/tray-dock-badge.test.mjs
-          } 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+          UI_TEST="packages/ui/src/sync/session-ui-store.test.js"
+          fails() { grep -oE '^\(fail\) .+' "$1" 2>/dev/null | sed -E 's/ \[[0-9.]+ ?ms\]$//' | sort -u; }
+
+          # Baseline: temporarily revert patch modifications to tracked files so the
+          # existing upstream test file runs against the pristine tag — capturing
+          # upstream's own pre-existing failures. A plain (no -u) stash leaves
+          # untracked patch-added files and node_modules in place.
+          : > "$RUNNER_TEMP/baseline-fails.txt"
+          if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            git stash push --quiet
+            bun test "$UI_TEST" 2>&1 | tee "$RUNNER_TEMP/baseline.log" || true
+            fails "$RUNNER_TEMP/baseline.log" > "$RUNNER_TEMP/baseline-fails.txt" || true
+            git stash pop --quiet || { echo "::error::failed to restore patches after baseline run"; exit 1; }
+          fi
+
+          # Patched run of the same existing upstream file.
+          bun test "$UI_TEST" 2>&1 | tee "$RUNNER_TEMP/test.log" || true
+          fails "$RUNNER_TEMP/test.log" > "$RUNNER_TEMP/patched-fails.txt" || true
+
+          # NEW failures = present in the patched run but not in the upstream baseline.
+          comm -13 "$RUNNER_TEMP/baseline-fails.txt" "$RUNNER_TEMP/patched-fails.txt" > "$RUNNER_TEMP/new-fails.txt" || true
+          BASE_N="$(wc -l < "$RUNNER_TEMP/baseline-fails.txt" 2>/dev/null | tr -d ' ')"
+
+          # Patch-added test files have no upstream baseline — they must pass strictly.
+          bun test packages/electron/tray.test.mjs packages/electron/tray-dock-badge.test.mjs 2>&1 | tee "$RUNNER_TEMP/test-electron.log"
+          ERC=$?
+
+          if [ -s "$RUNNER_TEMP/new-fails.txt" ]; then
+            echo "::error::Patches introduced NEW test failures beyond the upstream baseline (${BASE_N:-0} pre-existing tolerated):"
+            cat "$RUNNER_TEMP/new-fails.txt"
+            {
+              echo "## Patched tree introduced NEW test failures beyond the upstream ${UPSTREAM_TAG} baseline"
+              echo
+              echo "Pre-existing upstream failures tolerated: ${BASE_N:-0}"
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/new-fails.txt"
+              echo '```'
+            } >> "$RUNNER_TEMP/conflict.md"
+            exit 1
+          fi
+          if [ "${ERC:-1}" -ne 0 ]; then
+            echo "::error::patch-added electron tests failed (no upstream baseline for these files)"
+            { echo "## patch-added electron tests failed"; echo; echo '```'; tail -n 40 "$RUNNER_TEMP/test-electron.log"; echo '```'; } >> "$RUNNER_TEMP/conflict.md"
+            exit 1
+          fi
+          echo "::notice::Tests OK — tolerated ${BASE_N:-0} pre-existing upstream failure(s) in ${UI_TEST}; no new failures; patch-added electron tests green."
 
       - name: Build Electron app (arm64, ad-hoc)
         working-directory: packages/electron

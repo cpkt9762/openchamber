@@ -1,8 +1,8 @@
 diff --git a/packages/ui/src/components/chat/ChatInput.tsx b/packages/ui/src/components/chat/ChatInput.tsx
-index 924fcbfa..4bd37619 100644
+index cbb4e972..8936d410 100644
 --- a/packages/ui/src/components/chat/ChatInput.tsx
 +++ b/packages/ui/src/components/chat/ChatInput.tsx
-@@ -1902,7 +1902,19 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
+@@ -997,7 +997,19 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
              }
          }
  
@@ -21,9 +21,9 @@ index 924fcbfa..4bd37619 100644
 +                    : {}),
 +        };
  
-         // Build the primary message (first part) and additional parts
-         let primaryText = '';
-@@ -2399,6 +2411,18 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
+         // Inline review comments and synthetic context are consumed before
+         // assembly so a failed send can restore exactly what it took.
+@@ -1243,6 +1255,18 @@ const ChatInputComponent: React.FC<ChatInputProps> = ({ onOpenSettings, scrollTo
                  return;
              }
  
@@ -43,10 +43,10 @@ index 924fcbfa..4bd37619 100644
                  useInputStore.getState().setAttachedFiles(allAttachments);
              }
 diff --git a/packages/ui/src/sync/session-ui-store.test.js b/packages/ui/src/sync/session-ui-store.test.js
-index 725cc36e..6708f504 100644
+index 468ff442..c1d428fd 100644
 --- a/packages/ui/src/sync/session-ui-store.test.js
 +++ b/packages/ui/src/sync/session-ui-store.test.js
-@@ -411,3 +411,96 @@ describe('routeMessage skill invocation', () => {
+@@ -454,3 +454,96 @@ describe('routeMessage skill invocation', () => {
      expect(sendCommandCalls).toHaveLength(0);
    });
  });
@@ -144,12 +144,12 @@ index 725cc36e..6708f504 100644
 +  });
 +});
 diff --git a/packages/ui/src/sync/session-ui-store.ts b/packages/ui/src/sync/session-ui-store.ts
-index e4f92def..379a545d 100644
+index bd8b803d..34ff9bc5 100644
 --- a/packages/ui/src/sync/session-ui-store.ts
 +++ b/packages/ui/src/sync/session-ui-store.ts
-@@ -173,6 +173,12 @@ export function routeMessage(params: {
- type SendMessageOptions = {
+@@ -203,6 +203,12 @@ type SendMessageOptions = {
    sessionId?: string
+   directory?: string
    delivery?: 'steer'
 +  // Set when the send was initiated from an open new-session draft. sendMessage()
 +  // runs after handleSubmit's pre-send awaits (response-style fetch, snippet
@@ -160,7 +160,7 @@ index e4f92def..379a545d 100644
  }
  
  type AssistantMessageSessionExecution = {
-@@ -1058,7 +1064,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
+@@ -1110,7 +1116,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
      }
  
      // ---- New session from draft ----
@@ -178,15 +178,19 @@ index e4f92def..379a545d 100644
        const createdDraftSession = await materializeOpenDraftSession({
          providerID,
          modelID,
-@@ -1162,8 +1177,14 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
+@@ -1214,11 +1229,16 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
        filename: a.filename,
      }))
  
+-    if (targetSessionId) {
+-      await applyArmedGoal(targetSessionId, currentSessionDirectory)
 +    if (!targetSessionId) {
 +      // No draft and no resolved session — refuse rather than routing with an
 +      // empty sessionId, which the server would mis-handle / drop silently.
 +      throw new Error("No target session for message; aborting to avoid mis-routing")
-+    }
+     }
++
++    await applyArmedGoal(targetSessionId, currentSessionDirectory)
 +
      await routeMessage({
 -      sessionId: targetSessionId || "",
